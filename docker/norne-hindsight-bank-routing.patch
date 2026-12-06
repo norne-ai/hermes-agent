@@ -1,0 +1,23 @@
+diff --git a/plugins/memory/hindsight/__init__.py b/plugins/memory/hindsight/__init__.py
+--- a/plugins/memory/hindsight/__init__.py
++++ b/plugins/memory/hindsight/__init__.py
+@@ -37,5 +37,6 @@
+ from utils import read_json_or_empty
+ 
++from .bank_routing import shared_bank_id
+ from .embedded import (
+     _RETRIABLE_CONNECTION_MARKERS,
+     _build_embedded_profile_env,
+@@ -1074,6 +1075,12 @@
+             user=self._user_id,
+             session=self._session_id,
+         )
++        self._bank_id = shared_bank_id(
++            cfg,
++            platform=self._platform, user_id=self._user_id,
++            chat_id=self._chat_id, chat_type=self._chat_type,
++        ) or self._bank_id
++
+         budget = cfg.get("recall_budget") or cfg.get("budget") or banks.get("budget", "mid")
+         self._budget = budget if budget in _VALID_BUDGETS else "mid"
+         memory_mode = cfg.get("memory_mode", "hybrid")
