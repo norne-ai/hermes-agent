@@ -287,11 +287,12 @@ class WhatsAppBehaviorMixin(OwnAccessPolicyMixin):
 
 
 def resolve_whatsapp_bridge_dir() -> Path:
-    """Bridge directory for CLI and adapter. A read-only install tree (e.g. Docker
-    /opt/hermes) is mirrored to HERMES_HOME so npm install works."""
+    """Use a bundled bridge when available, or mirror a read-only source tree for npm."""
     import shutil
     from hermes_constants import get_hermes_home
     install_bridge = Path(__file__).resolve().parents[2] / "scripts" / "whatsapp-bridge"
+    if (install_bridge / "node_modules" / ".hermes-pkg-hash").is_file():
+        return install_bridge
     hermes_home_bridge = get_hermes_home() / "scripts" / "whatsapp-bridge"
     try:
         (install_bridge / ".write_test").touch()
