@@ -383,10 +383,8 @@ RUN mkdir -p /opt/hermes/bin && \
 # first, live git second, unknown third), and both `hermes dump` and
 # banner.get_git_banner_state() consume it through version_info.
 #
-# A local `docker build` without CI gets the minimal all-zero fallback
-# stamp below; version_info skips the placeholder commit, so dump honestly
-# reports "(unknown)". updateMechanism is `external`: the image is rebuilt
-# and re-pulled, it never updates itself.
+# Local builds can pass the checked-out commit through HERMES_GIT_SHA.
+# Without a stamp or commit, version_info skips the all-zero placeholder.
 #
 # The versioned, non-secret provenance marker is the authoritative runtime
 # signal that this filesystem came from an immutable image.  It deliberately
@@ -394,10 +392,16 @@ RUN mkdir -p /opt/hermes/bin && \
 # checkout) and /opt/data (the mutable HERMES_HOME volume).  Its `revision`
 # is read from the install stamp; the fallback stamp's all-zero commit maps
 # to null.
+ARG HERMES_GIT_SHA
 RUN set -eu; \
     if [ ! -f /opt/hermes/install-stamp.json ]; then \
-        printf '{"schemaVersion":2,"commit":"0000000000000000000000000000000000000000","distribution":"docker","source":"fallback","updateMechanism":"external"}\n' \
-            > /opt/hermes/install-stamp.json; \
+        if [ -n "$HERMES_GIT_SHA" ]; then \
+            python3 scripts/write_install_stamp.py --output install-stamp.json \
+                --commit "$HERMES_GIT_SHA" --source docker --distribution docker --update-mechanism external; \
+        else \
+            printf '{"schemaVersion":2,"commit":"0000000000000000000000000000000000000000","distribution":"docker","source":"fallback","updateMechanism":"external"}\n' \
+                > /opt/hermes/install-stamp.json; \
+        fi; \
     fi; \
     python3 -c 'import json; from pathlib import Path; path = Path("/opt/hermes/install-stamp.json"); stamp = json.loads(path.read_text()); stamp["pmRuntime"] = "/opt/hermes/pm-runtime"; path.write_text(json.dumps(stamp) + "\n")'; \
     mkdir -p /etc/hermes; \
@@ -528,3 +532,31 @@ VOLUME [ "/opt/data" ]
 # intercepted by /init's POSIX shell.
 ENTRYPOINT [ "/opt/hermes/docker/entrypoint-dispatch.sh" ]
 CMD [ ]
+
+FROM scratch AS norne-hindsight-source
+ADD --checksum=sha256:badbbeea55e14487bfa3069b2625d4225faaf62f8ad9307a62deef4d76f60b7b \
+    https://codeload.github.com/vectorize-io/hindsight/tar.gz/d56c4acdf59c41957613d399094cdf8c489b060c \
+    /hindsight.tar.gz
+
+FROM runtime AS norne-production
+# The adapter uses this package hash to skip npm install at gateway startup.
+RUN cd scripts/whatsapp-bridge && \
+    npm ci --no-audit --no-fund --fetch-retries=5 && \
+    sha256sum package.json | cut -c1-16 > node_modules/.hermes-pkg-hash && \
+    node --test ./*.test.mjs && \
+    npm cache clean --force
+
+RUN --mount=from=norne-hindsight-source,source=/hindsight.tar.gz,target=/tmp/hindsight.tar.gz \
+    set -eu; \
+    mkdir -p plugins/memory/hindsight; \
+    tar -xzf /tmp/hindsight.tar.gz --strip-components=3 \
+        -C plugins/memory/hindsight --wildcards '*/hindsight-integrations/hermes/*'; \
+    python=/opt/hermes/.venv/bin/python; \
+    uv=$(find /opt/hermes/tools -maxdepth 2 -path '*/uv-*/uv' -type f); \
+    "$uv" pip freeze --python "$python" --exclude-editable > /tmp/hermes-constraints.txt; \
+    "$uv" --no-cache pip install --python "$python" --constraint /tmp/hermes-constraints.txt \
+        hindsight-client==0.10.1 hindsight-embed==0.10.1 aiohttp-retry==2.9.1; \
+    rm /tmp/hermes-constraints.txt; \
+    "$python" -c 'from hindsight_client import Hindsight; from plugins.memory import load_memory_provider; assert load_memory_provider("hindsight").name == "hindsight"'
+
+FROM runtime AS default

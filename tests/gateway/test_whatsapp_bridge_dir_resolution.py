@@ -58,3 +58,28 @@ def test_readonly_install_mirrors_to_hermes_home(tmp_path, monkeypatch):
     assert (expected / "package.json").exists()
 
 
+def test_bundled_install_takes_precedence_over_persisted_bridge(tmp_path, monkeypatch):
+    install_root = tmp_path / "install"
+    install_bridge = install_root / "scripts" / "whatsapp-bridge"
+    _seed_install_tree(install_bridge)
+    node_modules = install_bridge / "node_modules"
+    node_modules.mkdir()
+    (node_modules / ".hermes-pkg-hash").write_text("bundled\n")
+
+    hermes_home = tmp_path / "hermes_home"
+    persisted_bridge = hermes_home / "scripts" / "whatsapp-bridge"
+    _seed_install_tree(persisted_bridge)
+
+    monkeypatch.setattr(
+        whatsapp_common, "__file__",
+        str(install_root / "gateway" / "platforms" / "whatsapp_common.py"),
+    )
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: hermes_home)
+
+    def reject_write_probe(self, *args, **kwargs):
+        raise PermissionError("read-only install tree")
+
+    monkeypatch.setattr(Path, "touch", reject_write_probe)
+    assert whatsapp_common.resolve_whatsapp_bridge_dir() == install_bridge
+
+
