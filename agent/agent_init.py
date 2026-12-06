@@ -1300,6 +1300,10 @@ def _memory_provider_init_kwargs(agent, platform) -> Dict[str, Any]:
         _val = getattr(agent, f"_{_ident}")
         if _val:
             kwargs[_ident] = _val
+    if kwargs["platform"] == "whatsapp" and kwargs.get("user_id"):
+        from gateway.whatsapp_identity import whatsapp_memory_user_id
+
+        kwargs["user_id"] = whatsapp_memory_user_id(kwargs["user_id"])
     if agent.session_cwd:
         kwargs["cwd"] = agent.session_cwd
     # Profile identity for per-profile provider scoping
