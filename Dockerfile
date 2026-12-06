@@ -551,6 +551,8 @@ RUN --mount=from=norne-hindsight-source,source=/hindsight.tar.gz,target=/tmp/hin
     mkdir -p plugins/memory/hindsight; \
     tar -xzf /tmp/hindsight.tar.gz --strip-components=3 \
         -C plugins/memory/hindsight --wildcards '*/hindsight-integrations/hermes/*'; \
+    install -m 0644 docker/norne_hindsight_bank_routing.py plugins/memory/hindsight/bank_routing.py; \
+    git apply docker/norne-hindsight-bank-routing.patch; \
     python=/opt/hermes/.venv/bin/python; \
     uv=$(find /opt/hermes/tools -maxdepth 2 -path '*/uv-*/uv' -type f); \
     "$uv" pip freeze --python "$python" --exclude-editable > /tmp/hermes-constraints.txt; \
