@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Set
 
 from hermes_constants import get_hermes_dir
@@ -66,6 +67,16 @@ def normalize_whatsapp_mention_jid(value: str) -> str:
     )
 
 
+def _read_lid_mapping(path: Path) -> str:
+    try:
+        return normalize_whatsapp_identifier(json.loads(path.read_text(encoding="utf-8-sig")))
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as exc:
+        logger.debug("whatsapp_identity: failed to read %s: %s", path, exc)
+        return ""
+
+
 def expand_whatsapp_aliases(identifier: str) -> Set[str]:
     """All identifiers transitively reachable via the bridge's ``lid-mapping-*.json`` files;
     always includes the normalized input itself (empty set if it normalizes to empty)."""
@@ -83,17 +94,7 @@ def expand_whatsapp_aliases(identifier: str) -> Set[str]:
             continue
         resolved.add(current)
         for suffix in ("", "_reverse"):
-            mapping_path = session_dir / f"lid-mapping-{current}{suffix}.json"
-            if not mapping_path.exists():
-                continue
-            try:
-                # utf-8-sig: our fix for BOM'd lid-mapping files written on Windows.
-                mapped = normalize_whatsapp_identifier(
-                    json.loads(mapping_path.read_text(encoding="utf-8-sig"))
-                )
-            except (OSError, json.JSONDecodeError) as exc:
-                logger.debug("whatsapp_identity: failed to read %s: %s", mapping_path, exc)
-                continue
+            mapped = _read_lid_mapping(session_dir / f"lid-mapping-{current}{suffix}.json")
             if mapped and mapped not in resolved:
                 queue.append(mapped)
     return resolved
@@ -110,3 +111,18 @@ def canonical_whatsapp_identifier(identifier: str) -> str:
     # when no lid-mapping files are present.
     aliases = expand_whatsapp_aliases(normalized)
     return min(aliases, key=lambda c: (len(c), c))
+
+
+def whatsapp_memory_user_id(identifier: str) -> str:
+    """Keep existing LID-scoped memories reachable when the bridge supplies a phone JID."""
+    jid = normalize_whatsapp_mention_jid(identifier)
+    number, _, domain = jid.partition("@")
+    if domain != "s.whatsapp.net":
+        return jid or identifier
+
+    session_dir = get_hermes_dir("platforms/whatsapp/session", "whatsapp/session")
+    lid = _read_lid_mapping(session_dir / f"lid-mapping-{number}.json")
+    if lid.isascii() and lid.isdigit():
+        if _read_lid_mapping(session_dir / f"lid-mapping-{lid}_reverse.json") == number:
+            return f"{lid}@lid"
+    return identifier
