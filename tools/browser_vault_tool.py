@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import secrets
 import logging
+import string
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -569,6 +570,102 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     return json.dumps(out)
 
 
+def browser_vault_generate_password(
+    page_url: str, identifier: str, *, length: Optional[int] = None, symbols: bool = True,
+    task_id: Optional[str] = None,
+) -> str:
+    """Generate and save a local login before filling the new password on its signup page."""
+    from urllib.parse import urlsplit
+
+    from agent.redact import register_vault_redaction_value
+    from agent.vault_login_classifier import (
+        LoginControl, build_fill_js, build_inspection_js, select_signup_password_fields,
+    )
+    from agent.vault_store import VaultError, get_vault_store, normalize_origin
+
+    def failure(error_type: str, message: str, **metadata: Any) -> str:
+        return json.dumps({"success": False, "error_type": error_type, "error": message, **metadata})
+
+    identifier = identifier.strip()
+    if not identifier or len(identifier) > 320 or any(ord(c) < 32 for c in identifier):
+        return failure("invalid_identifier", "Provide the username, email, or phone used for signup.")
+    if (length is not None and (type(length) is not int or not 16 <= length <= 128)) or type(symbols) is not bool:
+        return failure("invalid_password_policy", "Use a length from 16 to 128 and a boolean symbols option.")
+    try:
+        parts = urlsplit(page_url)
+        if parts.scheme not in ("http", "https") or parts.username is not None or parts.password is not None:
+            raise ValueError
+        origin = normalize_origin(page_url)
+        if parts.scheme != "https" and parts.hostname not in ("localhost", "127.0.0.1"):
+            raise ValueError
+    except (ValueError, VaultError):
+        return failure("invalid_page_url", "Provide the open HTTPS signup page URL.")
+
+    task = task_id or "default"
+    supervisor = _ensure_supervisor(task)
+    if supervisor is None:
+        return failure("supervisor_required", "Open the signup page in a supervised Hermes browser.")
+    exact_page = f"location.href === new URL({json.dumps(page_url)}).href"
+    if not supervisor.focus_page(origin, accept=exact_page).get("ok"):
+        return failure("signup_page_not_found", "Open the requested signup page in this browser session.")
+    nonce = secrets.token_hex(16)
+    inspection = supervisor.evaluate_runtime(
+        f"({exact_page}) ? ({build_inspection_js(nonce)}) : null"
+    )
+    controls = _parse_json_result(inspection.get("result"))
+    if not inspection.get("ok") or not isinstance(controls, list):
+        return failure("signup_inspection_failed", "The signup page changed or could not be inspected.")
+    fields = select_signup_password_fields([LoginControl.from_dict(raw) for raw in controls])
+    if not fields:
+        return failure("signup_form_not_found", "Could not identify a single new-password form on this page.")
+
+    minimum = max(16, *(field.min_length or 0 for field in fields))
+    maximum = min([128, *(field.max_length for field in fields if field.max_length is not None)])
+    password_length = length if length is not None else max(minimum, min(24, maximum))
+    if not minimum <= password_length <= maximum:
+        return failure("unsupported_password_policy", "The requested length does not fit the signup form.")
+    groups = [string.ascii_lowercase, string.ascii_uppercase, string.digits]
+    if symbols:
+        groups.append("!@#$%&*-_")
+    alphabet = "".join(groups)
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(password_length))
+        if all(any(char in group for char in password) for group in groups):
+            break
+
+    store = get_vault_store()
+    identifier_type = "email" if "@" in identifier else (
+        "phone" if identifier.lstrip("+").isdigit() else "username"
+    )
+    try:
+        meta = store.add_item(
+            "login", parts.hostname,
+            {"identifier_type": identifier_type, "identifier": identifier, "password": password},
+            origin=origin, signup=True,
+        )
+        password = store.resolve_secret(meta.id)["password"]
+    except VaultError:
+        return failure("signup_save_failed", "Could not save a generated login. Check the vault for an existing login.")
+    except Exception:
+        return failure("signup_save_failed", "Could not save the generated login in the local vault.")
+
+    metadata = {"handle": meta.id, "origin": origin, "saved": True}
+    if (not minimum <= len(password) <= maximum or (length is not None and len(password) != length)
+            or any(char not in alphabet for char in password)
+            or any(not any(char in group for char in password) for group in groups)):
+        return failure("saved_password_policy_mismatch", "The saved password does not fit this policy.", **metadata)
+    register_vault_redaction_value(password)
+    fills = [{"index": field.index, "token": "new-password", "value": password} for field in fields]
+    try:
+        result = _eval_js_secret(task, build_fill_js(fills, origin, nonce, expected_url=page_url))
+        filled = _parse_json_result(result.get("result"))
+    except Exception:
+        return failure("signup_fill_failed", "The login was saved, but filling could not be verified.", **metadata)
+    if not result.get("success") or not isinstance(filled, dict) or filled.get("filled") != len(fields):
+        return failure("signup_fill_failed", "The login was saved, but filling could not be verified.", **metadata)
+    return json.dumps({"success": True, "filled_fields": len(fields), **metadata})
+
+
 def _confirm_payment_fill(label: str, origin: str) -> bool:
     """Human confirmation before a card is written into a page: a prompt injection that reaches a checkout
     must not be able to spend. Routes through the approval surface of the active session (gateway button
@@ -697,6 +794,14 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     return res["raw"] if "raw" in res else json.dumps(res)
 
 
+def _handle_vault_generate_password(args: Dict[str, Any], **kwargs) -> str:
+    tid = kwargs.get("task_id")
+    return _fenced_page_op(tid, lambda: browser_vault_generate_password(
+        str(args.get("page_url") or ""), str(args.get("identifier") or ""),
+        length=args.get("length"), symbols=args.get("symbols", True), task_id=tid,
+    ))
+
+
 def _handle_vault_enter_code(args: Dict[str, Any], **kwargs) -> str:
     tid = kwargs.get("task_id")
     return _fenced_page_op(tid, lambda: browser_vault_enter_code(handle=str(args.get("handle") or ""), task_id=tid))
@@ -723,6 +828,36 @@ def _handle_vault_fill(args: Dict[str, Any], **kwargs) -> str:
 from tools.registry import no_cache_check_fn, registry  # noqa: E402
 
 _check_vault_available = no_cache_check_fn(_check_vault_available)
+
+registry.register(
+    name="browser_vault_generate_password",
+    toolset="browser",
+    schema={
+        "name": "browser_vault_generate_password",
+        "description": (
+            "When the user requests account registration, generate a password, save the login in the "
+            "local Hermes vault, and fill the password and confirmation on the open signup page. "
+            "Returns a handle and fill status. Does not submit the form. Use ordinary browser input "
+            "for the signup identifier, never for the password."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "page_url": {"type": "string", "description": "Exact URL of the open signup page."},
+                "identifier": {"type": "string", "description": "Email, username, or phone used for signup."},
+                "length": {"type": "integer", "minimum": 16, "maximum": 128,
+                           "description": "Explicit length when required. Defaults to 24 within the form's limits."},
+                "symbols": {"type": "boolean", "default": True,
+                            "description": "Include symbols unless the site disallows them."},
+            },
+            "required": ["page_url", "identifier"],
+            "additionalProperties": False,
+        },
+    },
+    handler=_handle_vault_generate_password,
+    check_fn=_check_vault_available,
+    emoji="🔐",
+)
 
 registry.register(
     name="browser_vault_list",

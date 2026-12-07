@@ -429,14 +429,22 @@ _VAULT_INPUT_TOOL_HINT = "the browser's input tool"
 def _rewrite_browser_vault(td: Dict[str, Any], available: set) -> Optional[Dict[str, Any]]:
     """Name the concrete input tool for typing the login identifier: `fill_input` inside browser_exec code, or
     browser_type on the built-in stack. Resolved here because the two live in different toolsets."""
+    fn = td["function"]
+    description = fn.get("description", "")
+    if "browser_vault_generate_password" in available and fn["name"] in (
+        "browser_vault_list", "browser_vault_save_login",
+    ):
+        description += (
+            " For user-requested account signup, call browser_vault_generate_password "
+            "with the open signup page URL and the account identifier."
+        )
     if "browser_exec" in available:
         concrete = "`fill_input` inside browser_exec"
     elif "browser_type" in available:
         concrete = "browser_type"
     else:
-        return td
-    fn = td["function"]
-    return _fn_def({**fn, "description": fn.get("description", "").replace(_VAULT_INPUT_TOOL_HINT, concrete)})
+        concrete = _VAULT_INPUT_TOOL_HINT
+    return _fn_def({**fn, "description": description.replace(_VAULT_INPUT_TOOL_HINT, concrete)})
 
 
 _VAULT_NO_PASSWORD_NOTE = (" Vault note: on a login/checkout form call browser_vault_list first, then browser_vault_fill, or "
@@ -453,7 +461,9 @@ def _rewrite_input_tool_for_vault(td: Dict[str, Any], available: set) -> Optiona
     if "browser_vault_fill" not in available:
         return td
     fn = td["function"]
-    return _fn_def({**fn, "description": fn.get("description", "") + _VAULT_NO_PASSWORD_NOTE})
+    signup_note = (" For user-requested signup, use browser_vault_generate_password for the new password."
+                   if "browser_vault_generate_password" in available else "")
+    return _fn_def({**fn, "description": fn.get("description", "") + _VAULT_NO_PASSWORD_NOTE + signup_note})
 
 
 def _compose_rewriters(*fns):
@@ -476,6 +486,7 @@ _DYNAMIC_SCHEMA_REWRITERS = {
     "browser_type": _rewrite_input_tool_for_vault,
     "browser_vault_list": _rewrite_browser_vault,
     "browser_vault_fill": _rewrite_browser_vault,
+    "browser_vault_save_login": _rewrite_browser_vault,
     "delegate_task": _rewrite_delegate_task,
 }
 

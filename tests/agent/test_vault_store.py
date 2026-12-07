@@ -24,6 +24,20 @@ def _store(tmp_path) -> VaultStore:
     return store
 
 
+def test_signup_retry_preserves_saved_password_and_refuses_existing_login(tmp_path):
+    store = _store(tmp_path)
+    origin = "https://example.com"
+    signup = {"identifier_type": "email", "identifier": "new@example.com", "password": "first"}
+    initial = store.add_item("login", "signup", signup, origin, signup=True)
+    retry = store.add_item("login", "signup", {**signup, "password": "second"}, origin, signup=True)
+
+    assert retry.id == initial.id
+    assert store.resolve_secret(retry.id)["password"] == "first"
+    with pytest.raises(VaultError, match="already saved"):
+        store.add_item("login", "signup", {**signup, "identifier": "u@example.com"}, origin, signup=True)
+    assert len(store.list_items()) == 2
+
+
 @pytest.mark.parametrize(
     "op",
     ["list_items", "get_meta", "remove_item", "resolve_secret", "add_item"],

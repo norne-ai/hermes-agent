@@ -307,6 +307,8 @@ class VaultStore:
         label: str,
         secret: Dict[str, Any],
         origin: Optional[str] = None,
+        *,
+        signup: bool = False,
     ) -> VaultItemMeta:
         """Add an item. ``secret`` is the sensitive payload (encrypted at rest).
 
@@ -319,6 +321,8 @@ class VaultStore:
         """
         if kind not in VAULT_KINDS:
             raise VaultError(f"unknown vault kind {kind!r} (expected one of {VAULT_KINDS})")
+        if signup and kind != "login":
+            raise VaultError("signup requires a login item")
         label = (label or "").strip()
         if not label:
             raise VaultError("label is required")
@@ -365,6 +369,17 @@ class VaultStore:
         }
         with self._locked():
             items = self._read_all()
+            if signup:
+                matching = [
+                    item for item in items
+                    if item["kind"] == "login" and item["origin"] == norm_origin
+                    and item.get("identifier") == identifier
+                ]
+                if matching:
+                    if len(matching) == 1 and matching[0].get("generated_for_signup"):
+                        return self._meta(matching[0])
+                    raise VaultError("A login for this identifier and origin is already saved.")
+                record["generated_for_signup"] = True
             items.append(record)
             self._write_all(items)
         return self._meta(record)
