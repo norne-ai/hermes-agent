@@ -571,7 +571,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
 
 
 def browser_vault_generate_password(
-    page_url: str, identifier: str, *, length: Optional[int] = None, symbols: bool = True,
+    page_url: str, identifier: str, *, password_fields: list[str], length: Optional[int] = None, symbols: bool = True,
     task_id: Optional[str] = None,
 ) -> str:
     """Generate and save a local login before filling the new password on its signup page."""
@@ -579,13 +579,17 @@ def browser_vault_generate_password(
 
     from agent.redact import register_vault_redaction_value
     from agent.vault_login_classifier import (
-        LoginControl, build_fill_js, build_inspection_js, select_signup_password_fields,
+        LoginControl, build_fill_js, build_signup_inspection_js,
     )
     from agent.vault_store import VaultError, get_vault_store, normalize_origin
 
     def failure(error_type: str, message: str, **metadata: Any) -> str:
         return json.dumps({"success": False, "error_type": error_type, "error": message, **metadata})
 
+    if (not isinstance(password_fields, list) or not password_fields
+            or any(not isinstance(selector, str) or not selector.strip() for selector in password_fields)
+            or len(set(password_fields)) != len(password_fields)):
+        return failure("invalid_password_fields", "Supply a nonempty array of distinct password field CSS selectors.")
     identifier = identifier.strip()
     if not identifier or len(identifier) > 320 or any(ord(c) < 32 for c in identifier):
         return failure("invalid_identifier", "Provide the username, email, or phone used for signup.")
@@ -610,14 +614,15 @@ def browser_vault_generate_password(
         return failure("signup_page_not_found", "Open the requested signup page in this browser session.")
     nonce = secrets.token_hex(16)
     inspection = supervisor.evaluate_runtime(
-        f"({exact_page}) ? ({build_inspection_js(nonce)}) : null"
+        f"({exact_page}) ? ({build_signup_inspection_js(nonce, password_fields)}) : null"
     )
     controls = _parse_json_result(inspection.get("result"))
-    if not inspection.get("ok") or not isinstance(controls, list):
-        return failure("signup_inspection_failed", "The signup page changed or could not be inspected.")
-    fields = select_signup_password_fields([LoginControl.from_dict(raw) for raw in controls])
-    if not fields:
-        return failure("signup_form_not_found", "Could not identify a single new-password form on this page.")
+    if not inspection.get("ok"):
+        return failure("signup_inspection_failed", "The signup page could not be inspected.")
+    if not isinstance(controls, list) or len(controls) != len(password_fields):
+        return failure("invalid_password_fields", "Inspect the page again. Each selector must identify one distinct, "
+                       "visible, editable new password input on the requested page.")
+    fields = [LoginControl.from_dict(raw) for raw in controls]
 
     minimum = max(16, *(field.min_length or 0 for field in fields))
     maximum = min([128, *(field.max_length for field in fields if field.max_length is not None)])
@@ -798,7 +803,7 @@ def _handle_vault_generate_password(args: Dict[str, Any], **kwargs) -> str:
     tid = kwargs.get("task_id")
     return _fenced_page_op(tid, lambda: browser_vault_generate_password(
         str(args.get("page_url") or ""), str(args.get("identifier") or ""),
-        length=args.get("length"), symbols=args.get("symbols", True), task_id=tid,
+        password_fields=args.get("password_fields"), length=args.get("length"), symbols=args.get("symbols", True), task_id=tid,
     ))
 
 
@@ -845,12 +850,19 @@ registry.register(
             "properties": {
                 "page_url": {"type": "string", "description": "Exact URL of the open signup page."},
                 "identifier": {"type": "string", "description": "Email, username, or phone used for signup."},
+                "password_fields": {
+                    "type": "array", "minItems": 1, "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Inspect the page and supply one unique CSS selector per new password input "
+                                   "to receive the same generated password, including confirmation if present. "
+                                   "Inputs may be outside a form.",
+                },
                 "length": {"type": "integer", "minimum": 16, "maximum": 128,
                            "description": "Explicit length when required. Defaults to 24 within the form's limits."},
                 "symbols": {"type": "boolean", "default": True,
                             "description": "Include symbols unless the site disallows them."},
             },
-            "required": ["page_url", "identifier"],
+            "required": ["page_url", "identifier", "password_fields"],
             "additionalProperties": False,
         },
     },

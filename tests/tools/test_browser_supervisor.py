@@ -322,3 +322,55 @@ def test_evaluate_runtime_unserializable_value(chrome_cdp, supervisor_registry):
     out = supervisor.evaluate_runtime("Infinity")
     assert out["ok"] is True
     assert out["result"] == "Infinity"
+
+
+def test_vault_generates_for_explicit_password_fields(chrome_cdp, supervisor_registry, tmp_path, monkeypatch):
+    from functools import partial
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from agent.vault_store import get_vault_store
+    from tools import browser_vault_tool as vault
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text("""
+        <input id="signin" type="password" autocomplete="current-password">
+        <input id="email" type="email">
+        <input id="join" type="password">
+        <input id="again" type="password">
+    """)
+    supervisor = supervisor_registry.get_or_start(task_id="pytest-signup", cdp_url=chrome_cdp[0])
+    monkeypatch.setattr(vault, "_ensure_supervisor", lambda task: supervisor)
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=site)) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/"
+            supervisor.evaluate_runtime(f"location.assign({json.dumps(url)})")
+            deadline = time.monotonic() + 5
+            while not supervisor.evaluate_runtime("!!document.querySelector('#join')").get("result"):
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+
+            def generate(selectors):
+                return json.loads(vault._handle_vault_generate_password({
+                    "page_url": url, "identifier": "member@example.com", "password_fields": selectors,
+                }, task_id="pytest-signup"))
+
+            for invalid in (["input"], ["#join", "#missing"], ["#join", "input#join"],
+                            ["#email"], ["#signin"], ["["]):
+                assert generate(invalid)["error_type"] == "invalid_password_fields"
+            assert not get_vault_store().has_items()
+            result = generate(["#join", "#again"])
+            assert result["success"] and result["filled_fields"] == 2
+            login = get_vault_store().resolve_secret(result["handle"])
+            assert get_vault_store().get_meta(result["handle"]).identifier == "member@example.com"
+            assert login["password"] not in json.dumps(result)
+            assert supervisor.evaluate_runtime(
+                f"join.value === {json.dumps(login['password'])} && again.value === join.value && !signin.value"
+            )["result"] is True
+        finally:
+            server.shutdown()
+            thread.join()

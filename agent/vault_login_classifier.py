@@ -182,39 +182,6 @@ def select_password_fill(
     ]
 
 
-def select_signup_password_fields(controls: List[LoginControl]) -> List[LoginControl]:
-    """Select one new-password field and its optional confirmation in the same form."""
-    groups: Dict[int, List[LoginControl]] = {}
-    for control in controls:
-        if control.type == "password" and control.form_index is not None:
-            groups.setdefault(control.form_index, []).append(control)
-    candidates = []
-    for fields in groups.values():
-        if len(fields) > 2 or any(
-            {"current-password", "one-time-code"}.intersection(field.autocomplete.lower().split())
-            for field in fields
-        ):
-            continue
-        labels = [_normalize_text(field.label + " " + field.name) for field in fields]
-        confirmation = [
-            index for index, label in enumerate(labels)
-            if re.search(r"\b(?:confirm|confirmation|repeat|retype|verify|again)\b", label)
-        ]
-        if len(fields) == 1:
-            field = fields[0]
-            if not confirmation and (
-                "new-password" in field.autocomplete.lower().split()
-                or re.search(r"\b(?:new|create|choose|set) password\b", labels[0])
-            ):
-                candidates.append(fields)
-        elif len(confirmation) == 1:
-            index = confirmation[0]
-            candidates.append([fields[1 - index], fields[index]])
-        elif not confirmation and all("new-password" in field.autocomplete.lower().split() for field in fields):
-            candidates.append(fields)
-    return candidates[0] if len(candidates) == 1 else []
-
-
 def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLoginControl]:
     """Classify one control as a payment/address fill target (autocomplete token exact match 100,
     label/name heuristic 70), or None. Password/email inputs are never checkout targets."""
@@ -301,6 +268,38 @@ def build_otp_fills(otp_controls: List[ClassifiedLoginControl], code: str) -> Li
     return [{"index": best.control.index, "token": "one-time-code", "value": code}]
 
 
+# Shared by the explicit selector inspection and the final secret-bearing fill.
+_SIGNUP_TARGET_JS = r"""  const validSignupTarget = (el) =>
+    el instanceof HTMLInputElement && el.type === "password" && el.isConnected &&
+    !el.matches(":disabled") && !el.readOnly && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility === "visible" &&
+    (!el.form || new URL(el.form.action).origin === window.location.origin) &&
+    !/(?:^|\s)(?:current-password|one-time-code)(?:\s|$)/i.test(el.autocomplete);"""
+
+
+def build_signup_inspection_js(nonce: str, selectors: List[str]) -> str:
+    """Resolve exactly the nominated CSS selectors and return only length constraints and slots."""
+    return """(() => {
+%s
+%s
+  const targets = [];
+  try {
+    for (const selector of %s) {
+      const matches = roots.flatMap(root => Array.from(root.querySelectorAll(selector)));
+      if (matches.length !== 1 || !validSignupTarget(matches[0]) || targets.includes(matches[0])) return null;
+      targets.push(matches[0]);
+    }
+  } catch { return null; }
+  const nonce = %s;
+  return JSON.stringify(targets.map((el, index) => {
+    el.setAttribute("data-hermes-vault-slot", nonce + ":" + index);
+    // A replacement node can copy the DOM attribute but cannot inherit this property.
+    el[Symbol.for("hermes.signup.slot")] = nonce + ":" + index;
+    return {index, minLength: Math.max(0, el.minLength), maxLength: el.maxLength >= 0 ? el.maxLength : null};
+  }));
+})()""" % (_SHADOW_WALK_JS, _SIGNUP_TARGET_JS, json.dumps(selectors), json.dumps(nonce))
+
+
 def build_inspection_js(nonce: str) -> str:
     return (_LOGIN_CONTROL_INSPECTION_JS_TEMPLATE
             .replace("__WALK__", _SHADOW_WALK_JS)
@@ -364,7 +363,8 @@ def build_fill_js(fills: List[Dict[str, Any]], expected_origin: str, nonce: str 
     payload = json.dumps(
         [{"index": f["index"], "token": f.get("token", "current-password"), "value": f["value"]} for f in fills]
     )
-    return (_FILL_JS_TEMPLATE.replace("__EXPECTED_ORIGIN__", json.dumps(expected_origin))
+    return (_FILL_JS_TEMPLATE.replace("__SIGNUP_TARGET__", _SIGNUP_TARGET_JS)
+            .replace("__EXPECTED_ORIGIN__", json.dumps(expected_origin))
             .replace("__EXPECTED_URL__", json.dumps(expected_url))
             .replace("__WALK__", _SHADOW_WALK_JS)
             .replace("__FILLS__", payload).replace("__NONCE__", json.dumps(nonce)))
@@ -394,17 +394,14 @@ __WALK__
   };
   const signup = fills.some((f) => f.token === "new-password");
   const targets = signup ? fills.map((f) => findStamped(f.index)) : [];
-  const signupForm = targets[0]?.form;
-  const validSignupTarget = (el) => signupForm && new URL(signupForm.action).origin === expectedOrigin &&
-    el && el.isConnected && el.form === signupForm && !el.disabled && !el.readOnly &&
-    el.type === "password" && el.getClientRects().length > 0 &&
-    getComputedStyle(el).visibility === "visible" &&
-    !/(?:^|\\s)(?:current-password|one-time-code)(?:\\s|$)/i.test(el.autocomplete);
-  if (signup && !targets.every(validSignupTarget)) {
+__SIGNUP_TARGET__
+  const stillSelected = (el, i) => validSignupTarget(el) &&
+    el[Symbol.for("hermes.signup.slot")] === nonce + ":" + fills[i].index;
+  if (signup && !targets.every(stillSelected)) {
       return JSON.stringify({ refused: "signup_form_changed" });
   }
-  for (const f of fills) {
-    const el = findStamped(f.index);
+  for (const [i, f] of fills.entries()) {
+    const el = signup ? targets[i] : findStamped(f.index);
     if (!el || !el.isConnected) continue;
     if (f.token === "current-password" && el.type !== "password") continue;
     try {
@@ -415,7 +412,7 @@ __WALK__
         continue;
       }
       el.focus();
-      if (signup && (!validSignupTarget(el) || window.location.href !== new URL(expectedUrl).href)) break;
+      if (signup && (!stillSelected(el, i) || window.location.href !== new URL(expectedUrl).href)) break;
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
       // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
       if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
@@ -425,7 +422,8 @@ __WALK__
     } catch (e) { /* skip */ }
   }
   if (signup) {
-    filled = targets.filter((el, i) => validSignupTarget(el) && el.value === fills[i].value).length;
+    filled = targets.filter((el, i) => stillSelected(el, i) && el.value === fills[i].value).length;
+    for (const el of targets) delete el[Symbol.for("hermes.signup.slot")];
   }
   for (const root of roots) {
     root.querySelectorAll("[data-hermes-vault-slot]").forEach((n) => n.removeAttribute("data-hermes-vault-slot"));

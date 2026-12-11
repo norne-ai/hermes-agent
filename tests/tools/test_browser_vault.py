@@ -32,7 +32,6 @@ from agent.vault_login_classifier import (  # noqa: E402
     build_inspection_js,
     classify_login_control,
     select_password_fill,
-    select_signup_password_fields,
 )
 from agent.vault_store import (  # noqa: E402
     VaultError,
@@ -168,16 +167,17 @@ def _ctrl(**kw):
     return LoginControl(**base)
 
 
-class TestClassifier:
-    def test_signup_targets_new_and_confirmation_in_one_form(self):
-        current = _ctrl(type="password", autocomplete="current-password", form_index=0)
-        new = _ctrl(type="password", autocomplete="new-password", form_index=1, index=1)
-        confirm = _ctrl(type="password", label="Confirm password", form_index=1, index=2)
-        assert select_signup_password_fields([current, new, confirm]) == [new, confirm]
-        assert not select_signup_password_fields([current, confirm])
-        other = _ctrl(type="password", autocomplete="new-password", form_index=2, index=3)
-        assert not select_signup_password_fields([new, confirm, other])
+@pytest.mark.parametrize("fields", [None, [], "#password", [" "], [1], ["#pw", "#pw"]])
+def test_generate_password_requires_explicit_selectors(fields):
+    from tools.browser_vault_tool import _handle_vault_generate_password
 
+    args = {"page_url": "https://example.com/signup", "identifier": "me@example.com"}
+    if fields is not None:
+        args["password_fields"] = fields
+    assert json.loads(_handle_vault_generate_password(args))["error_type"] == "invalid_password_fields"
+
+
+class TestClassifier:
     def test_autocomplete_exact_match_maps_token(self):
         for token in ("username", "email", "tel", "current-password"):
             res = classify_login_control(_ctrl(autocomplete=token))

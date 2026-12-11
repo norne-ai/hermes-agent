@@ -436,7 +436,7 @@ def _rewrite_browser_vault(td: Dict[str, Any], available: set) -> Optional[Dict[
     ):
         description += (
             " For user-requested account signup, call browser_vault_generate_password "
-            "with the open signup page URL and the account identifier."
+            "with the open page URL, account identifier, and CSS selectors for the new password fields."
         )
     if "browser_exec" in available:
         concrete = "`fill_input` inside browser_exec"
