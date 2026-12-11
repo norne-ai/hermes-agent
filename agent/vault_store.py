@@ -354,7 +354,7 @@ class VaultStore:
             if missing:
                 raise VaultError(f"{kind} items require {', '.join(missing)}")
             if origin:
-                norm_origin = normalize_origin(origin)
+                norm_origin = "*" if kind == "payment" and origin.strip() == "*" else normalize_origin(origin)
 
         item_id = f"vault_{uuid.uuid4().hex[:12]}"
         record = {

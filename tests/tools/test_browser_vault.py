@@ -573,14 +573,34 @@ class TestBrowserVaultTools:
         finally:
             redact.clear_vault_redaction_values()
 
-    def test_payment_fill_requires_confirmation_then_fills_card_fields(self, store):
+    def test_payment_lookup_prefers_site_card_and_falls_back_to_default(self, store):
+        from tools.browser_vault_tool import _handle_vault_list
+
+        default = store.add_item(kind="payment", label="Default", origin="*", secret=_CARD)
+        local = store.add_item(kind="payment", label="Shop", origin="https://shop.test", secret=_CARD)
+        store.add_item(kind="payment", label="Unbound", secret=_CARD)
+        _add_login(store, "https://shop.test")
+        with patch("agent.vault_store.get_vault_store", return_value=store):
+            for url, expected in [("https://shop.test:443/cart", local), ("https://other.test", default)]:
+                result = json.loads(_handle_vault_list({"payment_origin": url}))
+                assert [item["handle"] for item in result["items"]] == [expected.id]
+                assert _CARD["card_number"] not in json.dumps(result)
+
+    def test_only_payment_accepts_wildcard(self, store):
+        with pytest.raises(VaultError):
+            _add_login(store, "*")
+        with pytest.raises(VaultError):
+            store.add_item(kind="address", label="Home", origin="*", secret=_ADDRESS)
+
+    @pytest.mark.parametrize("origin", ["https://shop.test", "*"])
+    def test_payment_fill_requires_confirmation_then_fills_card_fields(self, store, origin):
         """A card is written only after the user confirms (a prompt injection reaching a checkout must not be
         able to spend); the secret eval then targets the classified card controls and the result carries
         the field tokens but never a value."""
         from tools import browser_vault_tool
         from agent import redact
 
-        meta = store.add_item(kind="payment", label="Visa", origin="https://shop.test", secret=_CARD)
+        meta = store.add_item(kind="payment", label="Visa", origin=origin, secret=_CARD)
         controls = [
             {"autocomplete": "cc-number", "index": 0, "type": "text"},
             {"label": "Expiry (MM/YY)", "index": 1, "type": "text"},
@@ -611,8 +631,10 @@ class TestBrowserVaultTools:
             with patch("agent.vault_store.get_vault_store", return_value=store), \
                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
                  patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
-                 patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+                 patch("tools.approval_prompt.request_elicitation_consent", return_value="accept") as consent:
                 raw = browser_vault_tool.browser_vault_fill(meta.id)
+            assert "https://shop.test" in consent.call_args.args[0]
+            assert '"https://shop.test"' in secret_exprs[0]
             out = json.loads(raw)
             assert out["success"] is True and out["fields"] == ["cc-csc", "cc-exp", "cc-number"]
             assert _CARD["card_number"] not in raw and _CARD["cvc"] not in raw

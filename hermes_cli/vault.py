@@ -88,9 +88,9 @@ def _cmd_add(args) -> None:
 
             fields = PAYMENT_FIELDS if kind == "payment" else ADDRESS_FIELDS
             origin = ""
+            hint = "https://shop.example.com or * for any website" if kind == "payment" else "https://shop.example.com"
             while not origin:
-                origin = input("Site origin the item may be filled on (e.g. https://shop.example.com): ").strip()
-            c.print(f"[dim]{kind} fields are filled only on that origin; card values are read hidden.[/]")
+                origin = input(f"Site origin ({hint}): ").strip()
             secret = {}
             for field in fields:
                 required = field in REQUIRED_FIELDS[kind]

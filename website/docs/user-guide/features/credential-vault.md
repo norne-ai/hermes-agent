@@ -69,10 +69,12 @@ or the switch in **Settings → Passwords & Logins**.
 
 ## Paying and filling addresses
 
-Cards and addresses work the same way as logins: saved once (**Settings →
-Passwords & Logins → Add**, or `hermes vault add`), bound to the checkout site,
-and filled by the agent on that site only. **Every card fill asks you first**,
-with the same approval prompt as a dangerous command; declining writes nothing.
+Save a card or address in **Settings → Passwords & Logins → Add** or with
+`hermes vault add`. Enter the checkout site's origin to restrict the item to
+that site. For a default payment card, enter `*` as the origin. Hermes looks
+for a site-specific card first and falls back to default cards when none match.
+**Every card fill asks you first** and names the destination site in the prompt.
+Declining writes nothing.
 Headless sessions (cron, webhooks, the API server) cannot confirm and are
 refused, so a prompt injection that reaches a checkout page can ask, but it
 cannot spend. Address fills need no confirmation.

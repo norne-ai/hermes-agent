@@ -77,7 +77,9 @@ function isVaultKind(value: string | undefined): value is VaultKind {
   return !!value && (VAULT_KINDS as readonly string[]).includes(value)
 }
 
-function isValidOrigin(value: string): boolean {
+function isValidOrigin(value: string, kind: VaultKind): boolean {
+  if (kind === 'payment' && value === '*') return true
+
   try {
     const url = new URL(value)
 
@@ -343,10 +345,9 @@ export function VaultSettings({ subpage }: VaultSettingsProps = {}) {
       return
     }
 
-    // Every kind is filled only on the origin it was saved for; a card without an origin is unfillable.
     const origin = form.origin.trim()
 
-    if (!isValidOrigin(origin)) {
+    if (!isValidOrigin(origin, form.kind)) {
       setFormError(v.originInvalid)
 
       return

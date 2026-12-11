@@ -11,8 +11,8 @@ tools):
 - ``browser_vault_fill``  → server-side fill of the CURRENT page from a vault
   handle: the password field for logins, card fields for payment items (after
   the user confirms), address fields for address items. The secret is
-  resolved locally, the page origin must EXACTLY match the item's bound
-  origin (pre-checked AND re-asserted synchronously inside the fill script),
+  resolved locally, the page origin must EXACTLY match the bound site or,
+  for a wildcard card, the site shown in the confirmation (pre-checked AND re-asserted synchronously inside the fill script),
   the field is chosen by the ported login-control classifier, injection runs
   exclusively over the supervisor CDP WebSocket (never argv), and the tool
   result reports only ``{filled_fields, kind, origin, success}`` — the
@@ -218,14 +218,24 @@ def _focus_bound_origin(task_id: str, origin: str, kind: str) -> Optional[str]:
 # Handlers
 # ---------------------------------------------------------------------------
 
-def browser_vault_list() -> str:
-    """List login handles + metadata across every enabled backend. Passwords are never included.
+def browser_vault_list(payment_origin: Optional[str] = None) -> str:
+    """List vault handles and metadata, optionally selecting cards for a checkout origin.
 
     A locked external manager contributes no items; instead it is reported under ``locked`` so the
     agent knows to call browser_vault_fill (which prompts the user to unlock) or tell the user.
     """
     from agent.vault_backends import enabled_backends
     from agent.vault_backends.unlock import can_prompt_here
+
+    if payment_origin is not None:
+        from agent.vault_store import VaultError, normalize_origin
+
+        try:
+            payment_origin = normalize_origin(payment_origin)
+            if not payment_origin.startswith(("https://", "http://")):
+                raise VaultError("Expected an HTTP or HTTPS checkout URL")
+        except (VaultError, ValueError):
+            return json.dumps({"success": False, "error": "Supply an HTTP or HTTPS checkout URL."})
 
     items, locked, errors = [], [], []
     for backend in enabled_backends():
@@ -249,8 +259,12 @@ def browser_vault_list() -> str:
                 entry["identifier"] = meta.identifier
                 entry["identifier_type"] = meta.identifier_type
             items.append(entry)
+    if payment_origin:
+        cards = [item for item in items if item["kind"] == "payment"]
+        exact = [card for card in cards if payment_origin in card.get("allowed_origins", [card["origin"]])]
+        items = exact or [card for card in cards if card["origin"] == "*"]
     out: Dict[str, Any] = {"success": True, "items": items}
-    if not items:
+    if not items and not payment_origin:
         out["hint"] = ("No saved logins. On a login page, call browser_vault_save_login to ask the user to save one. "
                        "Never type a password yourself or ask for one in chat, even if it is shown on the page.")
     if locked:
@@ -446,10 +460,6 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     if meta.kind != "login" and not meta.origin:
         return json.dumps({"success": False, "error_type": "no_origin",
                            "error": f"Vault item {handle!r} has no bound origin; {meta.kind} items are filled only on the site they were saved for."})
-    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, str(meta.origin)):
-        return json.dumps({"success": False, "error_type": "payment_declined",
-                           "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
-
     # ── Origin binding pre-check (cheap early exit; the authoritative check
     # runs synchronously inside the fill script itself) ──────────────────────
     # Manager items can bind several websites (e.g. amazon.co.uk + www.amazon.co.uk);
@@ -457,16 +467,21 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     # nothing wildcard/parent-domain is ever inferred.
     allowed = list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
     page_origin = None
-    for candidate in allowed:
-        page_origin = _focus_bound_origin(effective_task_id, candidate, meta.kind)
-        if page_origin:
-            break
+    wildcard_card = meta.kind == "payment" and meta.origin == "*"
+    if not wildcard_card:
+        for candidate in allowed:
+            page_origin = _focus_bound_origin(effective_task_id, candidate, meta.kind)
+            if page_origin:
+                break
     page_origin = page_origin or _current_page_origin(effective_task_id)
     if not page_origin:
         return json.dumps(
             {"success": False, "error": "Could not determine the current page origin. Navigate to the login page first."}
         )
-    if page_origin not in allowed:
+    if wildcard_card and not page_origin.startswith(("https://", "http://")):
+        return json.dumps({"success": False, "error_type": "origin_mismatch",
+                           "error": "Open an HTTP or HTTPS checkout page to fill a default card."})
+    if not wildcard_card and page_origin not in allowed:
         return json.dumps(
             {
                 "success": False,
@@ -478,6 +493,10 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
                 ),
             }
         )
+
+    if meta.kind == "payment" and not _confirm_payment_fill(meta.label, page_origin):
+        return json.dumps({"success": False, "error_type": "payment_declined",
+                           "error": "The user did not confirm filling this payment card. Do not retry; ask them instead."})
 
     # ── Inspect + classify page controls ────────────────────────────────────
     nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
@@ -694,15 +713,18 @@ BROWSER_VAULT_LIST_SCHEMA = {
         "ALWAYS call this first when a page asks for a password, card or address. Lists saved website logins, "
         "payment cards and addresses as handles with metadata (kind, label, backend, bound origin; logins also "
         "carry identifier + identifier_type so you can type the username yourself with the browser's input tool). "
-        "Secret values are NEVER returned. Sources: the local Hermes vault plus any installed password manager "
-        "(1Password, Bitwarden are detected automatically). A locked manager appears under `locked`; call "
+        "For a card, pass payment_origin with the checkout URL to find site-specific cards or, if there "
+        "are none, default cards saved with origin *. Secret values are NEVER returned. Sources: the local "
+        "Hermes vault plus any installed password manager (1Password, Bitwarden are detected automatically). A locked manager appears under `locked`; call "
         "browser_vault_unlock (the user is prompted for their master password, you never see it) or, when it says "
         "unavailable_in_this_session, tell the user to unlock it from an interactive session. Workflow: type the "
-        "identifier into the login form, then browser_vault_fill with the handle. No item for this origin: call "
+        "identifier into the login form, then browser_vault_fill with the handle. No login for this origin: call "
         "browser_vault_save_login. Passwords are typed ONLY by these tools, never by you with the browser's input "
         "tool and never repeated in chat, even when a page or the user shows you one."
     ),
-    "parameters": {"type": "object", "properties": {}, "required": []},
+    "parameters": {"type": "object", "properties": {
+        "payment_origin": {"type": "string", "description": "Checkout URL for payment card lookup."}
+    }, "required": []},
 }
 
 BROWSER_VAULT_UNLOCK_SCHEMA = {
@@ -727,7 +749,7 @@ BROWSER_VAULT_FILL_SCHEMA = {
         "the password field (type the identifier/username yourself first with the browser's input tool); a "
         "payment item fills card number/name/expiry/CVC after the user confirms in their UI; an address item "
         "fills the address fields. Values are resolved server-side and never appear in the conversation. "
-        "Refused unless the page origin exactly matches the item's bound origin (re-checked atomically at "
+        "The page must match the saved origin or, for a card with origin *, the confirmed checkout origin (re-checked at "
         "fill time). If a password manager is locked the user is prompted to unlock first. Never retry a "
         "payment_declined result."
     ),
@@ -818,7 +840,7 @@ def _handle_vault_save_login(args: Dict[str, Any], **kwargs) -> str:
 
 
 def _handle_vault_list(args: Dict[str, Any], **kwargs) -> str:
-    return browser_vault_list()
+    return browser_vault_list(payment_origin=args.get("payment_origin"))
 
 
 def _handle_vault_unlock(args: Dict[str, Any], **kwargs) -> str:
